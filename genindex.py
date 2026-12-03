@@ -174,18 +174,17 @@ def git_modification_dates(repo):
     )
 
     for record in output.split('\x1e'):
-        if not record.strip():
+        if not record.strip('\x00\n'):
             continue
 
-        timestamp, _, paths = record.lstrip('\n').partition('\n')
+        timestamp, _, paths = record.lstrip('\x00\n').partition('\n')
         timestamp = int(timestamp.strip('\x00'))
 
-        for path in paths.rstrip('\n').split('\0'):
+        for path in paths.strip('\x00\n').split('\0'):
             if path:
                 dates.setdefault(path, timestamp)
 
     return dates
-
 
 def last_modification_date(entry, st, repo_dates, repo):
     """
