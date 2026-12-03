@@ -161,25 +161,44 @@ def pretty_size(n):
     return f'{n >> 10 * i} {UNITS[i - 1]}'
 
 
-def last_modification_date(entry, st, repo):
+def git_modification_dates(repo):
     """
-    Obtain the date of last modification of a file, using a Git repository if available.
+    Return a mapping of repository paths to their last commit timestamps.
+    """
+    dates = {}
+
+    output = repo.git.log(
+        '--format=%x1e%ct',
+        '--name-only',
+        '-z'
+    )
+
+    for record in output.split('\x1e'):
+        if not record.strip():
+            continue
+
+        timestamp, _, paths = record.lstrip('\n').partition('\n')
+        timestamp = int(timestamp.strip('\x00'))
+
+        for path in paths.rstrip('\n').split('\0'):
+            if path:
+                dates.setdefault(path, timestamp)
+
+    return dates
+
+
+def last_modification_date(entry, st, repo_dates, repo):
+    """
+    Obtain the date of last modification of a file, using Git if available.
     """
     modtime = st.st_mtime_ns // 1_000_000_000
-    if repo is not None:
-        try:
-            relative_path = os.path.relpath(entry, repo.working_tree_dir)
-            commit = next(repo.iter_commits(paths=relative_path, max_count=1), None)
 
-            if commit is not None:
-                # Date of the most recent commit that modified the entry
-                commit_mtime = commit.committed_datetime.timestamp()
-                # If we got the original modification time, preserve it
-                if modtime > commit_mtime:
-                    modtime = commit_mtime
+    if repo_dates is not None:
+        relative_path = os.path.relpath(entry.path, repo.working_tree_dir)
+        commit_mtime = repo_dates.get(relative_path.replace(os.sep, '/'))
 
-        except Exception as e:
-            print(f"Warning: {e}")
+        if commit_mtime is not None and modtime > commit_mtime:
+            modtime = commit_mtime
 
     return modtime
 
@@ -228,7 +247,7 @@ def render(title, icons, rows):
 '''
 
 
-def process_dir(path, opts, repo):
+def process_dir(path, opts, repo_dates, repo):
     """Write the index file of `path`; return the subdirectories to descend into."""
     output = opts.output_file.lower()
     entries, subdirs, icons = [], [], {'go-up'}
@@ -269,7 +288,7 @@ def process_dir(path, opts, repo):
                         if stat.S_ISREG(st.st_mode):
                             size = st.st_size
                             size_pretty = pretty_size(size)
-                        iso, human = format_mtime(last_modification_date(e, st, repo))
+                        iso, human = format_mtime(last_modification_date(e, st, repo_dates, repo))
                 except OSError as err:
                     log('ERROR accessing file:', err, e.path)
                     continue
@@ -344,6 +363,7 @@ def main(argv=None):
         parser.error(f'--output-file must be a plain file name: {opts.output_file!r}')
 
     repo = git_repo(opts)
+    repo_dates = git_modification_dates(repo) if repo else None
 
     # iterative DFS: no recursion limit on deep trees; `seen` breaks symlink cycles
     pending, seen = [opts.top_dir], set()
@@ -360,7 +380,7 @@ def main(argv=None):
         seen.add(key)
         if opts.verbose:
             log(f'Traversing dir {path}')
-        pending.extend(reversed(process_dir(path, opts, repo)))
+        pending.extend(reversed(process_dir(path, opts, repo_dates, repo)))
 
 
 if __name__ == '__main__':
