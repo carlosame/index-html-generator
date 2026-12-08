@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # ---
-# Copyright 2023 glowinthedark
+# Copyright 2023-2026 glowinthedark
+# Copyright 2026 carlosame
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -20,15 +21,18 @@
 # - hidden files (dot files, or the hidden attribute on Windows) are skipped; use `--include-hidden` to force inclusion
 # - skip specific files by regex, e.g.: `--exclude-regex "(build|node_modules|target|__pycache__)"`
 # - `--generic-icons` uses one icon for all regular files instead of per-type icons
+# - `--git-dates` if run inside a Git repository, uses dates from the most recent modifying commit
 
 import argparse
 import os
+import posixpath
 import re
 import stat
 import sys
 import time
 from fnmatch import fnmatch
 from functools import lru_cache
+from git import Repo
 from html import escape
 from urllib.parse import quote
 
@@ -158,6 +162,139 @@ def pretty_size(n):
     return f'{n >> 10 * i} {UNITS[i - 1]}'
 
 
+def git_modification_dates(repo, top_dir):
+    """
+    Return a mapping of repository paths to their last commit timestamps.
+    """
+    top_path = os.path.relpath(top_dir, repo.working_tree_dir).replace(os.sep, '/')
+    isCWD = top_path == '.'
+    if not isCWD:
+        top_path = top_path.rstrip('/')
+
+    # dates initially only contains timestamps of files or directories that
+    # contain at least one file, and that must be the latest timestamp
+    dates = {}
+
+    # For directories that contain files, dirmdates contains the earliest
+    # modification to it (possibly the moment when the directory was created).
+    # This will be useful in determining the date of last modification of their
+    # parents
+    dirmdates = {}
+
+    output = repo.git.log(
+        '--format=%x1e%ct',
+        '--name-only',
+        '-z'
+    )
+
+    for record in output.split('\x1e'):
+        if not record.strip('\x00\n'):
+            continue
+
+        timestamp, _, paths = record.lstrip('\x00\n').partition('\n')
+        timestamp = int(timestamp.strip('\x00'))
+
+        for path in paths.strip('\x00\n').split('\0'):
+            if path and posixpath.basename(path) != 'index.html':
+                if path.startswith(top_path) or isCWD:
+                    dates.setdefault(path, timestamp)
+                    path = posixpath.dirname(path)
+                    if path == "":
+                        continue
+                    dirdate = dates.get(path)
+                    edirdate = dirmdates.get(path)
+                    if dirdate:
+                        if timestamp > dirdate:
+                            dates[path] = timestamp
+                        else:
+                            dirdate = timestamp
+                        if edirdate and edirdate > dates[path]:
+                            dates[path] = edirdate
+                    else:
+                        dirdate = timestamp
+
+                    if not edirdate:
+                        dirmdates[path] = dirdate
+                    else:
+                        if dirdate < edirdate:
+                            dirmdates[path] = dirdate
+
+                else:
+                    # Obtain information potentially useful about parent
+                    # directories
+                    path = posixpath.dirname(path)
+                    if path == "":
+                        continue
+                    dirdate = dates.get(path)
+                    edirdate = dirmdates.get(path)
+                    if dirdate and edirdate and dirdate < edirdate:
+                        dates[path] = edirdate
+                        dirmdates[path] = dirdate
+                        # Swap variables so edirdate contains earlier date,
+                        # dirdate later date
+                        dirdate, edirdate = edirdate, dirdate
+                    if not dirdate or dirdate < timestamp:
+                        dates[path] = timestamp
+                    if not edirdate or edirdate > timestamp:
+                        dirmdates[path] = timestamp
+
+    # Obtain mod dates of parent directories
+    for path, edirdate in dirmdates.items():
+        path = posixpath.dirname(path)
+        if path == "":
+            continue
+
+        dirmdate = dirmdates.get(path)
+        mdate = dates.get(path)
+
+        if not dirmdate:
+            if not mdate or mdate < edirdate:
+                dates[path] = edirdate
+        else:
+            if dirmdate < edirdate:
+                # the subdirectory was created later than dirmdate
+                dirmdates[path] = edirdate
+            else:
+                edirdate = dirmdate
+            if mdate and mdate < edirdate:
+                dates[path] = edirdate
+
+        # See which parents lack dates
+        while True:
+            path = posixpath.dirname(path)
+            if path == "":
+                break
+
+            dirmdate = dirmdates.get(path)
+            if dirmdate:
+                if dirmdate > edirdate:
+                    edirdate = dirmdate
+                continue
+            if path in dates:
+                continue
+
+            # Minimum date of modification
+            dates[path] = edirdate
+
+    return dirmdates | dates
+
+
+def last_modification_date(entry, st, repo_dates, repo):
+    """
+    Obtain the date of last modification of a file, using Git if available.
+    """
+    modtime = st.st_mtime_ns // 1_000_000_000
+
+    if repo_dates is not None:
+        relative_path = os.path.relpath(entry.path, repo.working_tree_dir)
+        commit_mtime = repo_dates.get(relative_path.replace(os.sep, '/'))
+
+        if commit_mtime is not None and modtime > commit_mtime:
+            modtime = commit_mtime
+
+    return modtime
+
+
 @lru_cache(maxsize=4096)  # sibling files often share an mtime second
 def format_mtime(t):
     """(ISO 8601, locale) local-time strings, or ('', '-') when out of the platform's range."""
@@ -202,7 +339,7 @@ def render(title, icons, rows):
 '''
 
 
-def process_dir(path, opts):
+def process_dir(path, opts, repo_dates, repo):
     """Write the index file of `path`; return the subdirectories to descend into."""
     output = opts.output_file.lower()
     entries, subdirs, icons = [], [], {'go-up'}
@@ -243,7 +380,7 @@ def process_dir(path, opts):
                         if stat.S_ISREG(st.st_mode):
                             size = st.st_size
                             size_pretty = pretty_size(size)
-                        iso, human = format_mtime(st.st_mtime_ns // 1_000_000_000)
+                        iso, human = format_mtime(last_modification_date(e, st, repo_dates, repo))
                 except OSError as err:
                     log('ERROR accessing file:', err, e.path)
                     continue
@@ -279,6 +416,15 @@ def type_dir(s):
     return os.path.abspath(s)
 
 
+def git_repo(opts):
+    if opts.git_dates:
+        try:
+            return Repo(opts.top_dir, search_parent_directories=True)
+        except (Exception):
+            pass
+    return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='''DESCRIPTION:
     Generate directory index files (recursive is OFF by default).
@@ -299,12 +445,17 @@ def main(argv=None):
     parser.add_argument('--generic-icons', '-g', action='store_true',
                         help='use a single generic icon for all regular files instead of per-type icons '
                              '(folders and symlinks keep their own icons); produces smaller files')
+    parser.add_argument('--git-dates', '-t', action='store_true',
+                        help='if run inside a Git repository, use Git commit dates if previous to fs date')
     parser.add_argument('--verbose', '-v', action='store_true',
                         help='WARNING: can take longer time with complex file tree structures on slow terminals -'
                              ' verbosely list every processed file')
     opts = parser.parse_args(argv)
     if os.path.basename(opts.output_file) != opts.output_file or opts.output_file in ('', '.', '..'):
         parser.error(f'--output-file must be a plain file name: {opts.output_file!r}')
+
+    repo = git_repo(opts)
+    repo_dates = git_modification_dates(repo, opts.top_dir) if repo else None
 
     # iterative DFS: no recursion limit on deep trees; `seen` breaks symlink cycles
     pending, seen = [opts.top_dir], set()
@@ -321,7 +472,7 @@ def main(argv=None):
         seen.add(key)
         if opts.verbose:
             log(f'Traversing dir {path}')
-        pending.extend(reversed(process_dir(path, opts)))
+        pending.extend(reversed(process_dir(path, opts, repo_dates, repo)))
 
 
 if __name__ == '__main__':
